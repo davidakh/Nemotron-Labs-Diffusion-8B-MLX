@@ -6,8 +6,6 @@ import torch
 import transformers
 from transformers import AutoModel, AutoModelForCausalLM, AutoTokenizer
  
-base_config = getattr(transformers, "PreTrainedConfig", None) or transformers.PretrainedConfig
-base_config.pad_token_id = None
  
 mode = sys.argv[1] if len(sys.argv) > 1 else "dlm"
 new_tokens = 256
@@ -19,13 +17,16 @@ question = "Explain how a refrigerator keeps food cold, step by step, in about 2
 if mode == "dlm":
     name = "nvidia/Efficient-DLM-8B"
     tok = AutoTokenizer.from_pretrained(name, trust_remote_code=True)
-    model = AutoModel.from_pretrained(name, trust_remote_code=True, dtype=dtype).to(device).eval()
+    model = AutoModel.from_pretrained(name, trust_remote_code=True, torch_dtype=dtype).to(device).eval()
 else:
     name = "Qwen/Qwen3-8B"
     tok = AutoTokenizer.from_pretrained(name)
-    model = AutoModelForCausalLM.from_pretrained(name, dtype=dtype).to(device).eval()
+    model = AutoModelForCausalLM.from_pretrained(name, torch_dtype=dtype).to(device).eval()
  
-text = tok.apply_chat_template([{"role": "user", "content": question}], add_generation_prompt=True, tokenize=False)
+if mode == "dlm":
+    text = f"<extra_id_1>User\n{question}\n<extra_id_1>Assistant\n"
+else:
+    text = tok.apply_chat_template([{"role": "user", "content": question}], add_generation_prompt=True, tokenize=False)
 prompt_ids = tok(text, return_tensors="pt").input_ids.to(device)
 plen = prompt_ids.shape[1]
  
@@ -59,8 +60,11 @@ ids = out[0]
 if ids.shape[0] > plen and torch.equal(ids[:plen], prompt_ids[0]):
     ids = ids[plen:]
 ids = ids.tolist()
-if tok.eos_token_id in ids:
-    ids = ids[: ids.index(tok.eos_token_id)]
+stops = {tok.eos_token_id, tok.convert_tokens_to_ids("<|endoftext|>")}
+cut = next((i for i, t in enumerate(ids) if t in stops), len(ids))
+marker = tok("<extra_id_1>", add_special_tokens=False).input_ids
+cut = min([cut] + [i for i in range(len(ids)) if ids[i : i + len(marker)] == marker])
+ids = ids[:cut]
 n = len(ids)
  
 print(f"model={name}")
