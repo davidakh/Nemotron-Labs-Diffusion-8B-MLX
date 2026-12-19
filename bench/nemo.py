@@ -8,6 +8,7 @@ from transformers import AutoModel, AutoTokenizer
 model_id = "nvidia/Nemotron-Labs-Diffusion-8B"
 mode = sys.argv[1] if len(sys.argv) > 1 else "spec"
 new_tokens = 256
+block = int(sys.argv[2]) if len(sys.argv) > 2 else 32
 device = "mps"
 dtype = torch.float16
 question = "Explain how a refrigerator keeps food cold, in a few short paragraphs."
@@ -31,8 +32,8 @@ def run():
         if mode == "ar":
             return model.ar_generate(prompt_ids, max_new_tokens=new_tokens)
         if mode == "dlm":
-            return model.generate(prompt_ids, max_new_tokens=new_tokens, block_length=32, threshold=0.9, eos_token_id=eos)
-        return model.linear_spec_generate(prompt_ids, max_new_tokens=new_tokens, block_length=32, eos_token_id=eos)
+            return model.generate(prompt_ids, max_new_tokens=new_tokens, block_length=block, threshold=0.9, eos_token_id=eos)
+        return model.linear_spec_generate(prompt_ids, max_new_tokens=new_tokens, block_length=block, eos_token_id=eos)
  
 run()
 torch.mps.synchronize()
@@ -46,5 +47,5 @@ answer = answer[answer != eos] if eos is not None else answer
 count = int(answer.shape[0])
 nfe = int(nfe)
 print(tokenizer.decode(answer, skip_special_tokens=True))
-print(f"mode={mode} tokens={count} seconds={secs:.2f} tok/s={count / secs:.1f} passes={nfe} tokens/pass={count / max(nfe, 1):.2f} ms/pass={secs * 1000 / max(nfe, 1):.1f}")
+print(f"mode={mode} block={block} tokens={count} seconds={secs:.2f} tok/s={count / secs:.1f} passes={nfe} tokens/pass={count / max(nfe, 1):.2f} ms/pass={secs * 1000 / max(nfe, 1):.1f}")
  
