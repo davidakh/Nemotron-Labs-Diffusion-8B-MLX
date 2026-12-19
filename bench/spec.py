@@ -124,6 +124,9 @@ def ar_generate(prompt):
     return out, passes
 
 
+stats = []
+
+
 def spec_generate(prompt):
     cache = Cache(len(prompt) + new_tokens + 4 * block_length + 64)
     token = prefill(prompt, cache)
@@ -141,6 +144,7 @@ def spec_generate(prompt):
         while accepted < block_length and verify[accepted - 1] == block[accepted]:
             accepted += 1
         taken = verify[:accepted]
+        stats.append(accepted)
         cache.length += accepted
         token = taken[-1]
         if eos_id in taken:
@@ -191,8 +195,30 @@ prompts = [
 if "one" in flags:
     prompts = prompts[6:7]
 
+def timing():
+    cache = Cache(512)
+    cache.length = 300
+    cases = [("width 1 causal", 1, True, False), ("width 8 causal", 8, True, False), ("width 8 draft", 8, False, True), ("width 8 draft no lora", 8, False, False)]
+    for name, n, causal, drafting in cases:
+        tokens = mx.array([1000 + i for i in range(n)])
+        times = []
+        for _ in range(12):
+            t0 = time.perf_counter()
+            mx.eval(forward(tokens, cache, causal, drafting))
+            times.append((time.perf_counter() - t0) * 1000)
+        times.sort()
+        t0 = time.perf_counter()
+        graph = forward(tokens, cache, causal, drafting)
+        build = (time.perf_counter() - t0) * 1000
+        mx.eval(graph)
+        print(f"{name:<22} {times[len(times) // 2]:6.1f} ms  (graph build {build:.1f} ms)")
+
+
 if mode == "check":
     check()
+    sys.exit()
+if mode == "time":
+    timing()
     sys.exit()
 
 tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
@@ -223,6 +249,9 @@ for kind, question in prompts:
     rows.append({"kind": kind, "tokens": n, "passes": passes, "seconds": round(seconds, 2), "answer": tokenizer.decode(answer)})
     print(f"{mode} block={block_length} {kind:<5} tokens={n:>3} passes={passes:>3} tok/pass={n / passes:.2f} tok/s={n / seconds:.1f} ms/pass={seconds * 1000 / passes:.1f}")
 
+if stats:
+    hist = [stats.count(i) for i in range(1, block_length + 1)]
+    print("accepted per round histogram 1..block:", hist, f"full={hist[-1] / len(stats):.0%}")
 print(f"{mode} block={block_length} kernel={metal.enabled} lora={use_lora} overall tokens={total_tokens} tok/pass={total_tokens / total_passes:.2f} tok/s={total_tokens / total_seconds:.1f}")
 name = f"bench/spec-{mode}-{block_length}{'-plain' if not metal.enabled else ''}{'-nolora' if not use_lora else ''}.jsonl"
 with open(name, "w") as f:
