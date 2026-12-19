@@ -6,7 +6,8 @@ from transformers import AutoModel, AutoTokenizer
 
 model_id = "nvidia/Nemotron-Labs-Diffusion-8B"
 blocks = [int(b) for b in sys.argv[1].split(",")] if len(sys.argv) > 1 else [8, 16]
-out_path = sys.argv[2] if len(sys.argv) > 2 else "bench/mix.jsonl"
+lora = len(sys.argv) > 3 and sys.argv[3] == "lora"
+out_path = sys.argv[2] if len(sys.argv) > 2 else ("bench/mixlora.jsonl" if lora else "bench/mix.jsonl")
 new_tokens = 256
 device = "mps"
 dtype = torch.float16
@@ -36,6 +37,11 @@ def crop(cache, max_length):
 
 
 sys.modules[type(model).__module__]._crop_dynamic_cache = crop
+
+if lora:
+    from peft import PeftModel
+    PeftModel.from_pretrained(model, model_id, subfolder="linear_spec_lora").to(device, dtype).eval()
+    print("lora layers", sum(1 for m in model.modules() if hasattr(m, "_disable_adapters")))
 
 
 def encode(question):
