@@ -5,3 +5,6 @@ __pycache__/
 .DS_Store
 sweep.jsonl
 mix.jsonl
+mixlora.jsonl
+dump.npz
+spec-ar-8.jsonl
