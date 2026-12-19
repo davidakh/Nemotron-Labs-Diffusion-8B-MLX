@@ -64,7 +64,14 @@ mma_source = """
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    for (int t = 0; t < WD / 8; t++) simdgroup_store(acc[t], y + t * 8 * OUT + row0, OUT, ulong2(0, 0), true);
+    threadgroup float outs[SG * WD * 8];
+    uint base = simdgroup_index_in_threadgroup * WD * 8;
+    for (int t = 0; t < WD / 8; t++) simdgroup_store(acc[t], outs + base + t * 64, 8, ulong2(0, 0), true);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = thread_index_in_simdgroup; i < WD * 8; i += 32) {
+        uint w = (i / 64) * 8 + (i % 64) / 8;
+        y[w * OUT + row0 + i % 8] = half(outs[base + i]);
+    }
 """
 
 scalar = mx.fast.metal_kernel(name="scalar", input_names=["x", "weight"], output_names=["y"], source=scalar_source)
@@ -91,7 +98,7 @@ def linear(x, weight):
             output_dtypes=[mx.float16],
         )[0]
     width = 8 if n <= 8 else 16
-    if out % (8 * mma_groups):
+    if out % (8 * mma_groups) or k > 8192:
         return x @ weight.T
     if width != n:
         x = mx.concatenate([x, mx.zeros((width - n, k), dtype=x.dtype)])
@@ -101,6 +108,6 @@ def linear(x, weight):
         grid=(out // (8 * mma_groups) * 32 * mma_groups, 1, 1),
         threadgroup=(32 * mma_groups, 1, 1),
         output_shapes=[(width, out)],
-        output_dtypes=[mx.float32],
+        output_dtypes=[mx.float16],
     )[0]
-    return y[:n].astype(mx.float16)
+    return y if width == n else y[:n]
