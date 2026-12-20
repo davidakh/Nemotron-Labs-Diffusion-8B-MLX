@@ -60,7 +60,7 @@ git clone https://github.com/davidakh/Nemotron-Labs-Diffusion-8B-MLX.git
 cd Nemotron-Labs-Diffusion-8B-MLX
 python3.13 -m venv .venv
 .venv/bin/pip install -r requirements.txt
-.venv/bin/python bench/spec.py chat "Explain how a refrigerator keeps food cold." model=davidakh/Nemotron-Labs-Diffusion-8B-MLX-4bit
+.venv/bin/python bench/spec.py chat "Explain how a refrigerator keeps food cold." model=DavidAkh/Nemotron-Labs-Diffusion-8B-MLX-4bit
 ```
 
 That runs the pre-converted 4-bit weights (5.5 GB). To run 16-bit instead, leave out `model=`: the first run downloads NVIDIA's original weights (about 16 GB) and converts them in memory. Adding `q4` quantizes NVIDIA's weights to 4-bit on the fly.
