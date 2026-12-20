@@ -1,26 +1,32 @@
-import glob
 import json
 import os
+import shutil
 import sys
 import time
 import numpy as np
 import mlx.core as mx
 from mlx_lm.models.rope_utils import initialize_rope
+from huggingface_hub import snapshot_download
 from transformers import AutoTokenizer
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+here = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, here)
 import metal
 
-model_id = "nvidia/Nemotron-Labs-Diffusion-8B"
 mode = sys.argv[1] if len(sys.argv) > 1 else "spec"
-block_length = int(sys.argv[2]) if len(sys.argv) > 2 else 8
-flags = set(sys.argv[3:])
+rest = sys.argv[2:]
+question = rest.pop(0) if mode in ("chat", "save") and rest else None
+block_length = int(rest.pop(0)) if rest and rest[0].isdigit() else 8
+flags = set(f for f in rest if "=" not in f)
+options = dict(f.split("=", 1) for f in rest if "=" in f)
+model_id = options.get("model", "nvidia/Nemotron-Labs-Diffusion-8B")
 metal.enabled = "plain" not in flags
 use_lora = "nolora" not in flags
-new_tokens = 256
+new_tokens = 1024 if mode == "chat" else 256
 dtype = mx.float16
 
-snapshot = glob.glob(os.path.expanduser(f"~/.cache/huggingface/hub/models--{model_id.replace('/', '--')}/snapshots/*"))[0]
+snapshot = model_id if os.path.isdir(model_id) else snapshot_download(model_id)
+prepared = os.path.exists(os.path.join(snapshot, "mlx.json"))
 config = json.load(open(os.path.join(snapshot, "config.json")))
 heads = config["num_attention_heads"]
 kv_heads = config["num_key_value_heads"]
@@ -37,13 +43,18 @@ rope = initialize_rope(head_dim, rope_config["rope_theta"], False, rope_config, 
 
 raw = mx.load(os.path.join(snapshot, "model.safetensors"))
 weights = {}
+quantized = {}
+if prepared:
+    for key in [k for k in raw if k.endswith(".scales")]:
+        name = key[: -len(".scales")]
+        quantized[name] = (raw.pop(name), raw.pop(key), raw.pop(name + ".biases"))
 for key in list(raw.keys()):
     weights[key] = raw.pop(key).astype(dtype)
     mx.eval(weights[key])
 del raw
 
 lora = {}
-if use_lora:
+if use_lora and not prepared:
     adapter = mx.load(os.path.join(snapshot, "linear_spec_lora", "adapter_model.safetensors"))
     adapter_config = json.load(open(os.path.join(snapshot, "linear_spec_lora", "adapter_config.json")))
     factor = adapter_config["lora_alpha"] / adapter_config["r"]
@@ -52,9 +63,26 @@ if use_lora:
         lora[i] = (adapter[f"{prefix}.lora_A.weight"].astype(dtype), (adapter[f"{prefix}.lora_B.weight"] * factor).astype(dtype))
     mx.eval(lora)
 
+if "q4" in flags and not prepared:
+    for i in lora:
+        key = f"encoder.layers.{i}.self_attn.o_proj.weight"
+        down, up = lora[i]
+        quantized[key + ".draft"] = mx.quantize(weights[key] + up @ down, group_size=64, bits=4)
+        mx.eval(quantized[key + ".draft"])
+    for key in list(weights.keys()):
+        if key.endswith("proj.weight") or key == "diffusion_head.weight":
+            quantized[key] = mx.quantize(weights.pop(key), group_size=64, bits=4)
+            mx.eval(quantized[key])
+
 
 def w(name):
     return weights[name]
+
+
+def lin(x, name):
+    if name in quantized:
+        return metal.qlinear(x, *quantized[name])
+    return metal.linear(x, weights[name])
 
 
 class Cache:
@@ -70,13 +98,13 @@ def forward(tokens, cache, causal, drafting, last_only=False):
     x = w("encoder.embed_tokens.weight")[tokens]
     mask = None
     if causal and n > 1:
-        mask = mx.arange(start + n)[None, :] <= (start + mx.arange(n))[:, None]
+        mask = "causal"
     for i in range(layers):
         p = f"encoder.layers.{i}."
         h = mx.fast.rms_norm(x, w(p + "input_layernorm.weight"), eps)
-        q = metal.linear(h, w(p + "self_attn.q_proj.weight")).reshape(1, n, heads, head_dim).transpose(0, 2, 1, 3)
-        k = metal.linear(h, w(p + "self_attn.k_proj.weight")).reshape(1, n, kv_heads, head_dim).transpose(0, 2, 1, 3)
-        v = metal.linear(h, w(p + "self_attn.v_proj.weight")).reshape(1, n, kv_heads, head_dim).transpose(0, 2, 1, 3)
+        q = lin(h, p + "self_attn.q_proj.weight").reshape(1, n, heads, head_dim).transpose(0, 2, 1, 3)
+        k = lin(h, p + "self_attn.k_proj.weight").reshape(1, n, kv_heads, head_dim).transpose(0, 2, 1, 3)
+        v = lin(h, p + "self_attn.v_proj.weight").reshape(1, n, kv_heads, head_dim).transpose(0, 2, 1, 3)
         q = rope(q, offset=start)
         k = rope(k, offset=start)
         cache.keys[i][:, :, start : start + n, :] = k
@@ -85,19 +113,22 @@ def forward(tokens, cache, causal, drafting, last_only=False):
         values = cache.values[i][:, :, : start + n, :]
         o = mx.fast.scaled_dot_product_attention(q, keys, values, scale=scale, mask=mask)
         o = o.transpose(0, 2, 1, 3).reshape(n, heads * head_dim)
-        a = metal.linear(o, w(p + "self_attn.o_proj.weight"))
-        if drafting and use_lora:
+        if drafting and use_lora and p + "self_attn.o_proj.weight.draft" in quantized:
+            a = lin(o, p + "self_attn.o_proj.weight.draft")
+        else:
+            a = lin(o, p + "self_attn.o_proj.weight")
+        if drafting and use_lora and p + "self_attn.o_proj.weight.draft" not in quantized:
             down, up = lora[i]
             a = a + (o @ down.T) @ up.T
         x = x + a
         h = mx.fast.rms_norm(x, w(p + "post_attention_layernorm.weight"), eps)
-        g = metal.linear(h, w(p + "mlp.gate_proj.weight"))
-        u = metal.linear(h, w(p + "mlp.up_proj.weight"))
-        x = x + metal.linear(nn_silu(g) * u, w(p + "mlp.down_proj.weight"))
+        g = lin(h, p + "mlp.gate_proj.weight")
+        u = lin(h, p + "mlp.up_proj.weight")
+        x = x + lin(nn_silu(g) * u, p + "mlp.down_proj.weight")
     if last_only:
         x = x[-1:]
     x = mx.fast.rms_norm(x, w("encoder.norm.weight"), eps)
-    return metal.linear(x, w("diffusion_head.weight"))
+    return lin(x, "diffusion_head.weight")
 
 
 def nn_silu(x):
@@ -127,19 +158,18 @@ def ar_generate(prompt):
 stats = []
 
 
-def spec_generate(prompt):
+def spec_stream(prompt):
     cache = Cache(len(prompt) + new_tokens + 4 * block_length + 64)
     token = prefill(prompt, cache)
-    out = [token]
-    passes = 1
+    yield [token], 1
+    count = 1
     if token == eos_id:
-        return out, passes
-    while len(out) < new_tokens:
+        return
+    while count < new_tokens:
         block = [token] + [mask_id] * (block_length - 1)
         draft = mx.argmax(forward(mx.array(block), cache, False, True), axis=-1).tolist()
         block = [token] + draft[1:]
         verify = mx.argmax(forward(mx.array(block), cache, True, False), axis=-1).tolist()
-        passes += 2
         accepted = 1
         while accepted < block_length and verify[accepted - 1] == block[accepted]:
             accepted += 1
@@ -148,14 +178,23 @@ def spec_generate(prompt):
         cache.length += accepted
         token = taken[-1]
         if eos_id in taken:
-            out.extend(taken[: taken.index(eos_id) + 1])
-            break
-        out.extend(taken)
+            yield taken[: taken.index(eos_id) + 1], 2
+            return
+        count += len(taken)
+        yield taken, 2
+
+
+def spec_generate(prompt):
+    out = []
+    passes = 0
+    for tokens, cost in spec_stream(prompt):
+        out.extend(tokens)
+        passes += cost
     return out, passes
 
 
 def check():
-    ref = np.load("bench/dump.npz")
+    ref = np.load(os.path.join(here, "dump.npz"))
     prompt = ref["prompt"].tolist()
     cache = Cache(len(prompt) + 64)
     logits = np.array(forward(mx.array(prompt), cache, True, False).astype(mx.float32))[-8:]
@@ -214,6 +253,22 @@ def timing():
         print(f"{name:<22} {times[len(times) // 2]:6.1f} ms  (graph build {build:.1f} ms)")
 
 
+if mode == "save":
+    os.makedirs(question, exist_ok=True)
+    tensors = dict(weights)
+    for name, (q, s, b) in quantized.items():
+        tensors[name] = q
+        tensors[name + ".scales"] = s
+        tensors[name + ".biases"] = b
+    mx.save_safetensors(os.path.join(question, "model.safetensors"), tensors)
+    for name in ["config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "chat_template.jinja"]:
+        if os.path.exists(os.path.join(snapshot, name)):
+            shutil.copy(os.path.join(snapshot, name), question)
+    if not quantized and use_lora:
+        shutil.copytree(os.path.join(snapshot, "linear_spec_lora"), os.path.join(question, "linear_spec_lora"), dirs_exist_ok=True)
+    json.dump({"bits": 4 if quantized else 16, "group_size": 64, "source": "nvidia/Nemotron-Labs-Diffusion-8B"}, open(os.path.join(question, "mlx.json"), "w"), indent=2)
+    print("saved", question)
+    sys.exit()
 if mode == "check":
     check()
     sys.exit()
@@ -221,13 +276,38 @@ if mode == "time":
     timing()
     sys.exit()
 
-tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
+tokenizer = AutoTokenizer.from_pretrained(snapshot)
 generate = ar_generate if mode == "ar" else spec_generate
 
 
 def encode(question):
     text = tokenizer.apply_chat_template([{"role": "user", "content": question}], tokenize=False, add_generation_prompt=True)
     return tokenizer(text).input_ids
+
+
+if mode == "chat":
+    if not question:
+        sys.exit('usage: spec.py chat "your question" [block] [plain] [nolora]')
+    limit = new_tokens
+    new_tokens = 16
+    generate(encode("Hi"))
+    new_tokens = limit
+    stats.clear()
+    out = []
+    shown = ""
+    passes = 0
+    t0 = time.perf_counter()
+    for tokens, cost in spec_stream(encode(question)):
+        out.extend(t for t in tokens if t != eos_id)
+        passes += cost
+        text = tokenizer.decode(out)
+        if not text.endswith("\ufffd"):
+            print(text[len(shown):], end="", flush=True)
+            shown = text
+    seconds = time.perf_counter() - t0
+    print(tokenizer.decode(out)[len(shown):])
+    print(f"\n[{len(out)} tokens, {seconds:.1f} s, {len(out) / seconds:.1f} tok/s, {len(out) / passes:.2f} tokens/pass]")
+    sys.exit()
 
 
 generate(encode(prompts[0][1])[:])
@@ -253,7 +333,7 @@ if stats:
     hist = [stats.count(i) for i in range(1, block_length + 1)]
     print("accepted per round histogram 1..block:", hist, f"full={hist[-1] / len(stats):.0%}")
 print(f"{mode} block={block_length} kernel={metal.enabled} lora={use_lora} overall tokens={total_tokens} tok/pass={total_tokens / total_passes:.2f} tok/s={total_tokens / total_seconds:.1f}")
-name = f"bench/spec-{mode}-{block_length}{'-plain' if not metal.enabled else ''}{'-nolora' if not use_lora else ''}.jsonl"
+name = os.path.join(here, f"spec-{mode}-{block_length}{'-plain' if not metal.enabled else ''}{'-nolora' if not use_lora else ''}{'-q4' if quantized else ''}.jsonl")
 with open(name, "w") as f:
     for row in rows:
         f.write(json.dumps(row) + "\n")

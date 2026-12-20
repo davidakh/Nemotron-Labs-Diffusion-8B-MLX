@@ -9,3 +9,6 @@ mixlora.jsonl
 dump.npz
 spec-ar-8.jsonl
 spec-spec-8.jsonl
+old/
+bench/*.jsonl
+hf/
