@@ -54,7 +54,7 @@ for key in list(raw.keys()):
 del raw
 
 lora = {}
-if use_lora and not prepared:
+if use_lora and os.path.isdir(os.path.join(snapshot, "linear_spec_lora")):
     adapter = mx.load(os.path.join(snapshot, "linear_spec_lora", "adapter_model.safetensors"))
     adapter_config = json.load(open(os.path.join(snapshot, "linear_spec_lora", "adapter_config.json")))
     factor = adapter_config["lora_alpha"] / adapter_config["r"]

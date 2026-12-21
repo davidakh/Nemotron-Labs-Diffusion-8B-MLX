@@ -63,7 +63,7 @@ python3.13 -m venv .venv
 .venv/bin/python bench/spec.py chat "Explain how a refrigerator keeps food cold." model=DavidAkh/Nemotron-Labs-Diffusion-8B-MLX-4bit
 ```
 
-That runs the pre-converted 4-bit weights (5.5 GB). To run 16-bit instead, leave out `model=`: the first run downloads NVIDIA's original weights (about 16 GB) and converts them in memory. Adding `q4` quantizes NVIDIA's weights to 4-bit on the fly.
+That runs the pre-converted 4-bit weights (5.5 GB). For 16-bit, use `model=DavidAkh/Nemotron-Labs-Diffusion-8B-MLX` (16 GB). Leaving out `model=` downloads NVIDIA's original weights and converts them in memory. Adding `q4` quantizes NVIDIA's weights to 4-bit on the fly.
 
 `bench/spec.py <mode> [question or folder] [block] [flags]`
 
